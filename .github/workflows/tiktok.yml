@@ -1,0 +1,33 @@
+name: TikTok Tools
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: claim mode
+        default: 'claim'
+permissions:
+  contents: read
+jobs:
+  tiktok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan yt-dlp dan ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install --user -q yt-dlp
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          yt-dlp --version
+          ffmpeg -version | head -1
+      - name: Jalankan empat worker TikTok paralel
+        env:
+          QUEUE_URL: https://antre.luminarender.my.id
+          QUEUE_SECRET_WORKER: ${{ secrets.QUEUE_SECRET_WORKER }}
+        run: |
+          for i in 1 2 3 4; do
+            WORKER_ID=runner-clipforge-tiktok-${{ github.run_id }}-${{ github.run_attempt }}-$i \
+              node src/tiktok-worker.mjs &
+          done
+          wait
