@@ -1,0 +1,160 @@
+// Worker runner khusus Tools TikTok Audio + Preset.
+// Satu workflow menjalankan empat proses ini paralel. Tiap proses
+// claim satu job dari antrean VPS, mengambil audio dengan yt-dlp,
+// memindai komentar, mengunggah MP3 balik ke antrean, lalu complete.
+// IP runner kena blokir TikTok: job dikembalikan antre dan runner
+// berikutnya yang mencoba, bukan langsung gagal ke member.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {
+  ambilMetadataTikTok, unduhAudioTikTok, pindaiPresetKomentar,
+} from './tools-tiktok.mjs';
+
+const QUEUE = String(process.env.QUEUE_URL || 'https://antre.luminarender.my.id')
+  .replace(/\/$/, '');
+const SECRET = process.env.QUEUE_SECRET_WORKER || process.env.QUEUE_SECRET_RUNNER || '';
+const WORKER_ID = process.env.WORKER_ID || '';
+const IDLE_EXIT_MS = Number(process.env.TIKTOK_IDLE_EXIT_MS || 180_000);
+const MAX_RUNTIME_MS = Number(process.env.TIKTOK_MAX_RUNTIME_MS || 25 * 60_000);
+if (!SECRET || !/^runner-clipforge-tiktok-[a-z0-9-]+$/i.test(WORKER_ID)) {
+  console.error('QUEUE_SECRET_WORKER dan WORKER_ID runner-clipforge-tiktok-* wajib ada');
+  process.exit(1);
+}
+
+async function antrean(pathname, body) {
+  const res = await fetch(`${QUEUE}${pathname}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${SECRET}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`antrean ${pathname} HTTP ${res.status}: ${json.error || ''}`);
+  return json;
+}
+
+function klasifikasiGagal(err) {
+  const pesan = String(err?.stderr || err?.message || err || '');
+  const permanen = /private video|video unavailable|not available|removed|deleted|does not exist|invalid url|unsupported url/i
+    .test(pesan);
+  const blokir = /http error (403|429)|status code 403|status code 429|forbidden|too many requests|rate.?limit|blocked|captcha|login required|sign in to confirm|unable to download webpage|failed to extract|tiktok komentar http (403|429)|tiktok komentar status/i
+    .test(pesan);
+  const jaringan = /fetch failed|network|econn|etimedout|timed out|timeout|socket|temporary failure|connection reset/i
+    .test(pesan);
+  return {
+    blocked: blokir,
+    retryable: !permanen && (blokir || jaringan),
+    error: pesan.replace(/\s+/g, ' ').slice(0, 500),
+  };
+}
+
+async function kerjakan(job) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-tiktok-'));
+  const heartbeat = setInterval(() => {
+    antrean(`/tiktok/jobs/${job.id}/heartbeat`, { workerId: WORKER_ID })
+      .catch(err => console.error('heartbeat TikTok gagal:', err.message));
+  }, 15_000);
+  heartbeat.unref?.();
+  try {
+    console.log(`[${WORKER_ID}] ambil job TikTok ${job.id}`);
+    const metadata = await ambilMetadataTikTok(job.link);
+    const cache = await antrean(`/tiktok/jobs/${job.id}/cache-check`, {
+      workerId: WORKER_ID,
+      metadata: {
+        id: metadata.id,
+        title: metadata.title,
+        track: metadata.track,
+        uploader: metadata.uploader,
+        duration: metadata.duration,
+        comment_count: metadata.comment_count,
+      },
+    });
+    if (cache.cached) {
+      console.log(`[${WORKER_ID}] job TikTok ${job.id} kena cache video`);
+      return;
+    }
+    let komentarBlokir = null;
+    const [audio, pindai] = await Promise.all([
+      unduhAudioTikTok(job.link, dir),
+      pindaiPresetKomentar(metadata).catch(err => {
+        const kelas = klasifikasiGagal(err);
+        if (kelas.blocked) komentarBlokir = err;
+        console.error('pindai komentar TikTok gagal:', kelas.error);
+        return {
+          preset: null,
+          kandidat: [],
+          komentarDipindai: 0,
+          totalKomentar: metadata.comment_count || 0,
+          gagal: true,
+        };
+      }),
+    ]);
+    if (komentarBlokir) throw komentarBlokir;
+    const isi = fs.readFileSync(audio.file);
+    const upload = await fetch(`${QUEUE}/tiktok/jobs/${job.id}/upload-audio`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${SECRET}`,
+        'x-lumina-worker-id': WORKER_ID,
+        'content-type': 'audio/mpeg',
+      },
+      body: isi,
+      signal: AbortSignal.timeout(120_000),
+    });
+    const hasilUpload = await upload.json().catch(() => ({}));
+    if (!upload.ok) {
+      throw new Error(`upload audio TikTok HTTP ${upload.status}: ${hasilUpload.error || ''}`);
+    }
+    await antrean(`/tiktok/jobs/${job.id}/complete`, {
+      workerId: WORKER_ID,
+      metadata: {
+        id: metadata.id,
+        title: metadata.title,
+        track: metadata.track,
+        uploader: metadata.uploader,
+        duration: metadata.duration,
+        comment_count: metadata.comment_count,
+      },
+      pindai,
+    });
+    console.log(`[${WORKER_ID}] job TikTok ${job.id} selesai ${isi.length} byte`);
+  } catch (err) {
+    const kelas = klasifikasiGagal(err);
+    console.error(`[${WORKER_ID}] job TikTok ${job.id} gagal:`, kelas.error);
+    await antrean(`/tiktok/jobs/${job.id}/fail`, {
+      workerId: WORKER_ID,
+      error: kelas.error,
+      retryable: kelas.retryable,
+      blocked: kelas.blocked,
+    }).catch(e => console.error('lapor gagal TikTok ke antrean gagal:', e.message));
+  } finally {
+    clearInterval(heartbeat);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const mulai = Date.now();
+let terakhirAdaJob = Date.now();
+while (Date.now() - mulai < MAX_RUNTIME_MS) {
+  let hasil;
+  try {
+    hasil = await antrean('/tiktok/claim', { workerId: WORKER_ID });
+  } catch (err) {
+    console.error('claim TikTok gagal:', err.message);
+    await new Promise(r => setTimeout(r, 10_000));
+    continue;
+  }
+  if (!hasil.job) {
+    if (Date.now() - terakhirAdaJob >= IDLE_EXIT_MS) break;
+    await new Promise(r => setTimeout(r, 3000));
+    continue;
+  }
+  terakhirAdaJob = Date.now();
+  await kerjakan(hasil.job);
+  terakhirAdaJob = Date.now();
+}
+console.log(`[${WORKER_ID}] runner TikTok selesai`);
