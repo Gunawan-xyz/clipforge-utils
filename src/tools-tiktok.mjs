@@ -1,6 +1,7 @@
-// Tools TikTok versi awal khusus uji ID Awan (19 Des 2026).
-// Ambil audio saja dan cari link preset AM di komentar publik.
-// Bukan downloader video tanpa watermark.
+// Tools TikTok: Audio + Preset semua member dan Downloader
+// khusus uji ID Awan (19-21 Des 2026). Audio + Preset mengambil
+// MP3 dan mencari link preset AM di komentar publik. Downloader
+// pilihan Tanpa WM Biasa, Tanpa WM HD, dan Audio Only.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -207,4 +208,126 @@ export async function unduhAudioTikTok(link, dir) {
   const ukuran = fs.statSync(file).size;
   if (!ukuran || ukuran > 20 * 1024 * 1024) throw new Error('audio TikTok terlalu besar');
   return { file, ukuran };
+}
+
+// Downloader TikTok uji Awan (21 Des 2026): pilihan Tanpa WM
+// Biasa, Tanpa WM HD, Audio Only. yt-dlp mengambil format
+// playAddr tanpa watermark bawaan TikTok, bukan downloadAddr
+// berwatermark. Biasa dibatasi sisi pendek sekitar 576p supaya
+// ringan, HD mengambil video+audio terbaik yang tersedia lalu
+// digabung MP4. Batas kirim Telegram 50 MB, hasil dibatasi 49 MB.
+export async function infoMediaTikTok(file) {
+  try {
+    const { stdout } = await execFileP('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height,codec_name,r_frame_rate',
+      '-show_entries', 'format=duration', '-of', 'json', file,
+    ], { timeout: 30_000, killSignal: 'SIGKILL' });
+    const json = JSON.parse(stdout);
+    const stream = json.streams?.[0] || {};
+    const [pembilang, penyebut] = String(stream.r_frame_rate || '').split('/').map(Number);
+    return {
+      width: Number(stream.width) || 0,
+      height: Number(stream.height) || 0,
+      duration: Math.round(Number(json.format?.duration) || 0),
+      fps: penyebut ? Math.round(pembilang / penyebut) : 0,
+      codec: String(stream.codec_name || ''),
+    };
+  } catch {
+    return { width: 0, height: 0, duration: 0, fps: 0, codec: '' };
+  }
+}
+
+export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
+  fs.mkdirSync(dir, { recursive: true });
+  const pola = path.join(dir, `video-${mode}.%(ext)s`);
+  const format = mode === 'hd'
+    ? 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best'
+    : 'best[ext=mp4][height<=576]/best[height<=576]/best[ext=mp4]/best';
+  await execFileP(perintahYtDlp(), [
+    '--no-warnings', '--no-playlist', '--socket-timeout', '20',
+    '--max-filesize', '49M', '-f', format,
+    '--merge-output-format', 'mp4', '-o', pola, link,
+  ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  const kandidat = fs.readdirSync(dir)
+    .filter(nama => nama.startsWith(`video-${mode}.`))
+    .map(nama => path.join(dir, nama))
+    .filter(file => fs.statSync(file).size > 0)
+    .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+  const file = kandidat[0];
+  if (!file) throw new Error('video TikTok tidak terunduh');
+  const ukuran = fs.statSync(file).size;
+  if (ukuran > 49 * 1024 * 1024) throw new Error('video TikTok terlalu besar');
+  return { file, ukuran, ...(await infoMediaTikTok(file)) };
+}
+
+function urlGambarTikTok(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const host = u.hostname.toLowerCase();
+    return u.protocol === 'https:'
+      && (host.endsWith('.tiktokcdn.com') || host.endsWith('.tiktokcdn-us.com')
+        || host.endsWith('.tiktok.com'));
+  } catch { return false; }
+}
+
+// Slideshow foto TikTok: yt-dlp bisa memberi entries, format
+// gambar, atau thumbnails berisi semua foto. Video biasa juga
+// punya thumbnails beberapa ukuran sampul yang sama, jadi foto
+// hanya diambil bila URL-nya /photo/, ada entries, atau format
+// gambarnya memang isi posting.
+export function fotoSlideshowTikTok(metadata) {
+  const m = metadata || {};
+  const entries = Array.isArray(m.entries) ? m.entries.filter(Boolean) : [];
+  const formats = Array.isArray(m.formats) ? m.formats : [];
+  const formatGambar = formats.filter(f =>
+    /^(jpe?g|png|webp)$/i.test(String(f.ext || ''))
+    && urlGambarTikTok(f.url));
+  const postingFoto = /\/photo\//.test(String(m.webpage_url || ''))
+    || entries.length > 1 || formatGambar.length > 1;
+  if (!postingFoto) return [];
+  const urls = [];
+  const tambah = (url) => {
+    if (urlGambarTikTok(url) && !urls.includes(String(url))) urls.push(String(url));
+  };
+  for (const entry of entries) {
+    tambah(entry.url);
+    const thumbs = Array.isArray(entry.thumbnails) ? entry.thumbnails : [];
+    const terbesar = [...thumbs].sort((a, b) =>
+      ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)))[0];
+    if (terbesar) tambah(terbesar.url);
+    else tambah(entry.thumbnail);
+  }
+  if (urls.length < 2) {
+    for (const format of formatGambar) tambah(format.url);
+  }
+  if (urls.length < 2 && /\/photo\//.test(String(m.webpage_url || ''))) {
+    for (const thumb of Array.isArray(m.thumbnails) ? m.thumbnails : []) tambah(thumb.url);
+  }
+  return urls.slice(0, 20);
+}
+
+export async function unduhFotoSlideshowTikTok(urls, dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const hasil = [];
+  for (const [indeks, url] of urls.slice(0, 20).entries()) {
+    if (!urlGambarTikTok(url)) continue;
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.tiktok.com/' },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) throw new Error(`foto TikTok HTTP ${res.status}`);
+    const isi = Buffer.from(await res.arrayBuffer());
+    if (!isi.length || isi.length > 10 * 1024 * 1024) {
+      throw new Error('foto TikTok terlalu besar');
+    }
+    const tipe = String(res.headers.get('content-type') || '');
+    const ekstensi = tipe.includes('png') ? 'png'
+      : tipe.includes('webp') ? 'webp' : 'jpg';
+    const file = path.join(dir, `foto-${String(indeks + 1).padStart(2, '0')}.${ekstensi}`);
+    fs.writeFileSync(file, isi);
+    hasil.push({ file, ukuran: isi.length, ...(await infoMediaTikTok(file)) });
+  }
+  if (!hasil.length) throw new Error('foto slideshow TikTok tidak terunduh');
+  return hasil;
 }

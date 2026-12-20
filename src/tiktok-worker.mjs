@@ -1,7 +1,8 @@
-// Worker runner khusus Tools TikTok Audio + Preset.
-// Satu workflow menjalankan empat proses ini paralel. Tiap proses
-// claim satu job dari antrean VPS, mengambil audio dengan yt-dlp,
-// memindai komentar, mengunggah MP3 balik ke antrean, lalu complete.
+// Worker runner khusus Tools TikTok Audio + Preset dan
+// Downloader uji Awan. Satu workflow menjalankan empat proses
+// ini paralel. Tiap proses claim satu job dari antrean VPS,
+// mengambil media dengan yt-dlp, memindai komentar khusus
+// Audio + Preset, mengunggah hasil balik ke antrean, lalu complete.
 // IP runner kena blokir TikTok: job dikembalikan antre dan runner
 // berikutnya yang mencoba, bukan langsung gagal ke member.
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   ambilMetadataTikTok, unduhAudioTikTok, pindaiPresetKomentar,
+  unduhVideoTikTok, fotoSlideshowTikTok, unduhFotoSlideshowTikTok,
 } from './tools-tiktok.mjs';
 
 const QUEUE = String(process.env.QUEUE_URL || 'https://antre.luminarender.my.id')
@@ -52,6 +54,53 @@ function klasifikasiGagal(err) {
   };
 }
 
+function metadataRingkas(metadata, extra = {}) {
+  return {
+    id: metadata.id,
+    title: metadata.title,
+    description: metadata.description,
+    track: metadata.track,
+    uploader: metadata.uploader,
+    duration: metadata.duration,
+    comment_count: metadata.comment_count,
+    webpage_url: metadata.webpage_url,
+    width: metadata.width,
+    height: metadata.height,
+    fps: metadata.fps,
+    ...extra,
+  };
+}
+async function uploadHasil(job, indeks, hasil, tipe, nama) {
+  const isi = fs.readFileSync(hasil.file);
+  const upload = await fetch(`${QUEUE}/tiktok/jobs/${job.id}/upload-hasil/${indeks}`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${SECRET}`,
+      'x-lumina-worker-id': WORKER_ID,
+      'x-lumina-tipe-hasil': tipe,
+      'x-lumina-nama-hasil': nama,
+      'x-lumina-width': String(hasil.width || 0),
+      'x-lumina-height': String(hasil.height || 0),
+      'x-lumina-duration': String(hasil.duration || 0),
+      'content-type': tipe === 'video' ? 'video/mp4'
+        : tipe === 'foto' ? 'image/jpeg' : 'audio/mpeg',
+    },
+    body: isi,
+    signal: AbortSignal.timeout(180_000),
+  });
+  const hasilUpload = await upload.json().catch(() => ({}));
+  if (!upload.ok) {
+    throw new Error(`upload hasil TikTok HTTP ${upload.status}: ${hasilUpload.error || ''}`);
+  }
+  return isi.length;
+}
+function namaHasilTikTok(metadata, akhiran) {
+  const dasar = String(metadata.title || metadata.track || 'tiktok')
+    .replace(/[^\w\- ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 70)
+    || 'tiktok';
+  return `${dasar}${akhiran}`;
+}
+
 async function kerjakan(job) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-tiktok-'));
   const heartbeat = setInterval(() => {
@@ -64,17 +113,59 @@ async function kerjakan(job) {
     const metadata = await ambilMetadataTikTok(job.link);
     const cache = await antrean(`/tiktok/jobs/${job.id}/cache-check`, {
       workerId: WORKER_ID,
-      metadata: {
-        id: metadata.id,
-        title: metadata.title,
-        track: metadata.track,
-        uploader: metadata.uploader,
-        duration: metadata.duration,
-        comment_count: metadata.comment_count,
-      },
+      metadata: metadataRingkas(metadata),
     });
     if (cache.cached) {
       console.log(`[${WORKER_ID}] job TikTok ${job.id} kena cache video`);
+      return;
+    }
+    if (job.jenis === 'downloader') {
+      const mode = ['biasa', 'hd', 'audio'].includes(job.mode) ? job.mode : 'biasa';
+      let totalByte = 0;
+      let photoCount = 0;
+      let infoVideo = {};
+      if (mode === 'audio') {
+        const audio = await unduhAudioTikTok(job.link, dir);
+        totalByte += await uploadHasil(job, 0, audio, 'audio',
+          namaHasilTikTok(metadata, '.mp3'));
+      } else {
+        const fotoUrls = fotoSlideshowTikTok(metadata);
+        if (fotoUrls.length) {
+          const foto = await unduhFotoSlideshowTikTok(fotoUrls, dir);
+          photoCount = foto.length;
+          for (const [indeks, item] of foto.entries()) {
+            const ekstensi = path.extname(item.file) || '.jpg';
+            totalByte += await uploadHasil(job, indeks, item, 'foto',
+              namaHasilTikTok(metadata, `-${indeks + 1}${ekstensi}`));
+          }
+        } else {
+          let video;
+          try {
+            video = await unduhVideoTikTok(job.link, dir, mode);
+          } catch (err) {
+            // HD bisa melewati batas kirim Telegram. Turun ke
+            // Biasa supaya member tetap dapat video, kualitas
+            // asli hasil ditulis bot dari info file.
+            if (mode !== 'hd') throw err;
+            console.error('unduh HD TikTok gagal, turun Biasa:', err.message);
+            video = await unduhVideoTikTok(job.link, dir, 'biasa');
+          }
+          infoVideo = video;
+          totalByte += await uploadHasil(job, 0, video, 'video',
+            namaHasilTikTok(metadata, '.mp4'));
+        }
+      }
+      await antrean(`/tiktok/jobs/${job.id}/complete`, {
+        workerId: WORKER_ID,
+        metadata: metadataRingkas(metadata, {
+          width: infoVideo.width || metadata.width,
+          height: infoVideo.height || metadata.height,
+          duration: infoVideo.duration || metadata.duration,
+          fps: infoVideo.fps || metadata.fps,
+          photoCount,
+        }),
+      });
+      console.log(`[${WORKER_ID}] job downloader TikTok ${job.id} ${mode} selesai ${totalByte} byte`);
       return;
     }
     let komentarBlokir = null;
@@ -111,14 +202,7 @@ async function kerjakan(job) {
     }
     await antrean(`/tiktok/jobs/${job.id}/complete`, {
       workerId: WORKER_ID,
-      metadata: {
-        id: metadata.id,
-        title: metadata.title,
-        track: metadata.track,
-        uploader: metadata.uploader,
-        duration: metadata.duration,
-        comment_count: metadata.comment_count,
-      },
+      metadata: metadataRingkas(metadata),
       pindai,
     });
     console.log(`[${WORKER_ID}] job TikTok ${job.id} selesai ${isi.length} byte`);
