@@ -11,6 +11,7 @@ import os from 'node:os';
 import {
   ambilMetadataTikTok, unduhAudioTikTok, pindaiPresetKomentar,
   unduhVideoTikTok, fotoSlideshowTikTok, unduhFotoSlideshowTikTok,
+  ambilUrlFotoSlideshowTikTok, postingFotoTikTok,
 } from './tools-tiktok.mjs';
 
 const QUEUE = String(process.env.QUEUE_URL || 'https://antre.luminarender.my.id')
@@ -129,7 +130,15 @@ async function kerjakan(job) {
         totalByte += await uploadHasil(job, 0, audio, 'audio',
           namaHasilTikTok(metadata, '.mp3'));
       } else {
-        const fotoUrls = fotoSlideshowTikTok(metadata);
+        let fotoUrls = fotoSlideshowTikTok(metadata);
+        if (postingFotoTikTok(job.link, metadata)) {
+          try {
+            const lengkap = await ambilUrlFotoSlideshowTikTok(job.link);
+            if (lengkap.length > fotoUrls.length) fotoUrls = lengkap;
+          } catch (err) {
+            console.error('gallery-dl slideshow TikTok gagal, pakai sampul:', err.message);
+          }
+        }
         if (fotoUrls.length) {
           const foto = await unduhFotoSlideshowTikTok(fotoUrls, dir);
           photoCount = foto.length;

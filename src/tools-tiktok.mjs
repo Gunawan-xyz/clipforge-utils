@@ -184,13 +184,35 @@ function perintahYtDlp() {
   return process.env.YT_DLP_PATH || 'yt-dlp';
 }
 
+// yt-dlp menolak URL /photo/, posting yang sama terbaca lewat
+// /video/ sebagai audio plus sampul. Link asli tetap disimpan
+// di metadata supaya caption hasil menunjuk posting foto.
+export function linkYtDlpTikTok(link) {
+  try {
+    const url = new URL(String(link || ''));
+    if (HOST_TIKTOK.has(url.hostname.toLowerCase())) {
+      url.pathname = url.pathname.replace(/\/photo\/(\d+)/, '/video/$1');
+    }
+    return url.toString();
+  } catch { return String(link || ''); }
+}
+export function postingFotoTikTok(link, metadata) {
+  return /\/photo\/\d+/.test(String(link || ''))
+    || /\/photo\/\d+/.test(String(metadata?.webpage_url || ''))
+    || String(metadata?.thumbnail || '').includes('photomode');
+}
+
 export async function ambilMetadataTikTok(link) {
   const { stdout } = await execFileP(perintahYtDlp(), [
     '--dump-single-json', '--no-warnings', '--no-playlist',
-    '--socket-timeout', '20', link,
+    '--socket-timeout', '20', linkYtDlpTikTok(link),
   ], { timeout: 90_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
   const metadata = JSON.parse(stdout);
   if (!metadata?.id) throw new Error('metadata TikTok kosong');
+  if (postingFotoTikTok(link, metadata)) {
+    metadata._postingFoto = true;
+    if (/\/photo\/\d+/.test(String(link || ''))) metadata.webpage_url = String(link);
+  }
   return metadata;
 }
 
@@ -202,7 +224,7 @@ export async function unduhAudioTikTok(link, dir) {
     '--max-filesize', '20M',
     '-f', 'bestaudio[ext=mp3]/bestaudio/best',
     '-x', '--audio-format', 'mp3', '--audio-quality', '128K',
-    '-o', pola, link,
+    '-o', pola, linkYtDlpTikTok(link),
   ], { timeout: 180_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
   const file = path.join(dir, 'audio.mp3');
   const ukuran = fs.statSync(file).size;
@@ -247,7 +269,7 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
   await execFileP(perintahYtDlp(), [
     '--no-warnings', '--no-playlist', '--socket-timeout', '20',
     '--max-filesize', '49M', '-f', format,
-    '--merge-output-format', 'mp4', '-o', pola, link,
+    '--merge-output-format', 'mp4', '-o', pola, linkYtDlpTikTok(link),
   ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
   const kandidat = fs.readdirSync(dir)
     .filter(nama => nama.startsWith(`video-${mode}.`))
@@ -283,7 +305,9 @@ export function fotoSlideshowTikTok(metadata) {
   const formatGambar = formats.filter(f =>
     /^(jpe?g|png|webp)$/i.test(String(f.ext || ''))
     && urlGambarTikTok(f.url));
-  const postingFoto = /\/photo\//.test(String(m.webpage_url || ''))
+  const postingFoto = m._postingFoto === true
+    || /\/photo\//.test(String(m.webpage_url || ''))
+    || String(m.thumbnail || '').includes('photomode')
     || entries.length > 1 || formatGambar.length > 1;
   if (!postingFoto) return [];
   const urls = [];
@@ -301,8 +325,9 @@ export function fotoSlideshowTikTok(metadata) {
   if (urls.length < 2) {
     for (const format of formatGambar) tambah(format.url);
   }
-  if (urls.length < 2 && /\/photo\//.test(String(m.webpage_url || ''))) {
+  if (!urls.length && postingFoto) {
     for (const thumb of Array.isArray(m.thumbnails) ? m.thumbnails : []) tambah(thumb.url);
+    tambah(m.thumbnail);
   }
   return urls.slice(0, 20);
 }
@@ -330,4 +355,17 @@ export async function unduhFotoSlideshowTikTok(urls, dir) {
   }
   if (!hasil.length) throw new Error('foto slideshow TikTok tidak terunduh');
   return hasil;
+}
+
+
+// Daftar foto slideshow lengkap tidak diberikan yt-dlp. gallery-dl
+// di runner membaca posting foto publik, hasil URL-nya tetap
+// disaring ke CDN TikTok sebelum diunduh worker.
+export async function ambilUrlFotoSlideshowTikTok(link) {
+  const { stdout } = await execFileP(process.env.GALLERY_DL_PATH || 'gallery-dl', [
+    '--get-urls', '--no-mtime', String(link || ''),
+  ], { timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  const urls = [...new Set(String(stdout || '').split(/\s+/)
+    .map(url => url.trim()).filter(urlGambarTikTok))];
+  return urls.slice(0, 20);
 }

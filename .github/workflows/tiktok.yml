@@ -17,9 +17,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          python3 -m pip install --user -q yt-dlp
+          python3 -m pip install --user -q yt-dlp gallery-dl
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           yt-dlp --version
+          gallery-dl --version
           ffmpeg -version | head -1
       - name: Jalankan empat worker TikTok paralel
         env:
