@@ -207,25 +207,24 @@ export async function ambilMetadataTikTok(link) {
   // tetapi ditolak dari wilayah runner (job HD 21 Des 2026 07.20
   // WITA). Coba petunjuk negara ID lalu US sebelum menyerah,
   // runner berikutnya juga masih bisa mencoba wilayah lain.
+  const cobaMetadata = negara => execFileP(perintahYtDlp(), [
+    '--dump-single-json', '--no-warnings', '--no-playlist',
+    '--socket-timeout', '15', '--retries', '2',
+    ...(negara ? ['--xff', negara] : []),
+    linkYtDlpTikTok(link),
+  ], { timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
   let stdout = '';
-  let galatTerakhir;
-  for (const negara of [null, 'ID', 'US']) {
+  try {
+    ({ stdout } = await cobaMetadata(null));
+  } catch (err) {
+    const pesan = String(err?.stderr || err?.message || '');
+    if (!/status code 10231|video not available/i.test(pesan)) throw err;
+    // Petunjuk negara ID dan US dicoba paralel, bukan berurutan:
+    // geofence gagalnya cepat, tidak menunggu dua kali timeout.
     try {
-      ({ stdout } = await execFileP(perintahYtDlp(), [
-        '--dump-single-json', '--no-warnings', '--no-playlist',
-        '--socket-timeout', '20',
-        ...(negara ? ['--xff', negara] : []),
-        linkYtDlpTikTok(link),
-      ], { timeout: 90_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 }));
-      galatTerakhir = null;
-      break;
-    } catch (err) {
-      galatTerakhir = err;
-      const pesan = String(err?.stderr || err?.message || '');
-      if (!/status code 10231|video not available/i.test(pesan)) throw err;
-    }
+      ({ stdout } = await Promise.any([cobaMetadata('ID'), cobaMetadata('US')]));
+    } catch { throw err; }
   }
-  if (galatTerakhir) throw galatTerakhir;
   const metadata = JSON.parse(stdout);
   if (!metadata?.id) throw new Error('metadata TikTok kosong');
   if (postingFotoTikTok(link, metadata)) {
@@ -239,7 +238,8 @@ export async function unduhAudioTikTok(link, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const pola = path.join(dir, 'audio.%(ext)s');
   await execFileP(perintahYtDlp(), [
-    '--no-warnings', '--no-playlist', '--socket-timeout', '20',
+    '--no-warnings', '--no-playlist', '--socket-timeout', '15',
+    '--retries', '3', '--fragment-retries', '3',
     '--max-filesize', '20M',
     '-f', 'bestaudio[ext=mp3]/bestaudio/best',
     '-x', '--audio-format', 'mp3', '--audio-quality', '128K',
@@ -289,9 +289,12 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
   const pola = path.join(dir, `video-${mode}.%(ext)s`);
   const format = mode === 'hd'
     ? 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best'
-    : 'best[ext=mp4][width<=720][height<=1280]/best[width<=720][height<=1280]/best[ext=mp4][width<=1280][height<=720]/best[width<=1280][height<=720]/best[ext=mp4]/best';
+    // Biasa dahulukan H.264 <=720p: hasil bisa remux tanpa
+    // encode ulang, jauh lebih cepat daripada H.265.
+    : 'best[ext=mp4][vcodec^=avc1][width<=720][height<=1280]/best[ext=mp4][vcodec^=avc1][width<=1280][height<=720]/best[ext=mp4][width<=720][height<=1280]/best[width<=720][height<=1280]/best[ext=mp4][width<=1280][height<=720]/best[width<=1280][height<=720]/best[ext=mp4]/best';
   await execFileP(perintahYtDlp(), [
-    '--no-warnings', '--no-playlist', '--socket-timeout', '20',
+    '--no-warnings', '--no-playlist', '--socket-timeout', '15',
+    '--retries', '3', '--fragment-retries', '3', '--concurrent-fragments', '4',
     '--max-filesize', '1G', '-f', format,
     '--merge-output-format', 'mp4', '-o', pola, linkYtDlpTikTok(link),
   ], { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
@@ -322,15 +325,25 @@ export async function normalisasiVideoBiasaTikTok(file, dir) {
   const landscape = info.width > info.height;
   const kotak = landscape ? [1280, 720] : [720, 1280];
   const hasil = path.join(dir, 'video-biasa-720.mp4');
-  await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', [
-    '-y', '-i', file,
-    '-map', '0:v:0', '-map', '0:a?',
-    '-vf', `scale=w=${kotak[0]}:h=${kotak[1]}:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,format=yuv420p`,
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-    '-profile:v', 'high', '-level', '4.0',
-    '-c:a', 'aac', '-b:a', '128k',
-    '-movflags', '+faststart', hasil,
-  ], { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  // Sudah H.264, di dalam kotak 720p, maks 30FPS: remux copy
+  // saja (detik), tidak encode ulang. Encode hanya bila sumber
+  // H.265, lebih besar dari kotak, atau di atas 30FPS.
+  const sudahPas = info.codec === 'h264'
+    && info.width > 0 && info.width <= kotak[0]
+    && info.height > 0 && info.height <= kotak[1]
+    && (!info.fps || info.fps <= 30);
+  const argumen = sudahPas
+    ? ['-y', '-i', file, '-map', '0:v:0', '-map', '0:a?',
+      '-c', 'copy', '-movflags', '+faststart', hasil]
+    : ['-y', '-i', file,
+      '-map', '0:v:0', '-map', '0:a?',
+      '-vf', `scale=w=${kotak[0]}:h=${kotak[1]}:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,format=yuv420p`,
+      '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
+      '-profile:v', 'high', '-level', '4.0',
+      '-c:a', 'aac', '-b:a', '128k',
+      '-movflags', '+faststart', hasil];
+  await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', argumen,
+    { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
   if (!fs.existsSync(hasil) || !fs.statSync(hasil).size) {
     throw new Error('normalisasi video TikTok Biasa gagal');
   }
@@ -389,8 +402,8 @@ export function fotoSlideshowTikTok(metadata) {
 export async function unduhFotoSlideshowTikTok(urls, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const hasil = [];
-  for (const [indeks, url] of urls.slice(0, 20).entries()) {
-    if (!urlGambarTikTok(url)) continue;
+  await Promise.all(urls.slice(0, 20).map(async (url, indeks) => {
+    if (!urlGambarTikTok(url)) return;
     const res = await fetch(url, {
       headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.tiktok.com/' },
       signal: AbortSignal.timeout(60_000),
@@ -405,10 +418,11 @@ export async function unduhFotoSlideshowTikTok(urls, dir) {
       : tipe.includes('webp') ? 'webp' : 'jpg';
     const file = path.join(dir, `foto-${String(indeks + 1).padStart(2, '0')}.${ekstensi}`);
     fs.writeFileSync(file, isi);
-    hasil.push({ file, ukuran: isi.length, ...(await infoMediaTikTok(file)) });
-  }
-  if (!hasil.length) throw new Error('foto slideshow TikTok tidak terunduh');
-  return hasil;
+    hasil[indeks] = { file, ukuran: isi.length, ...(await infoMediaTikTok(file)) };
+  }));
+  const bersih = hasil.filter(Boolean);
+  if (!bersih.length) throw new Error('foto slideshow TikTok tidak terunduh');
+  return bersih;
 }
 
 

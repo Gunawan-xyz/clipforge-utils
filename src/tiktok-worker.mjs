@@ -170,8 +170,10 @@ async function kerjakan(job) {
   }, 15_000);
   heartbeat.unref?.();
   try {
+    const t0 = Date.now();
     console.log(`[${WORKER_ID}] ambil job TikTok ${job.id}`);
     const metadata = await ambilMetadataTikTok(job.link);
+    const tMetadata = Date.now() - t0;
     const cache = await antrean(`/tiktok/jobs/${job.id}/cache-check`, {
       workerId: WORKER_ID,
       metadata: metadataRingkas(metadata),
@@ -226,7 +228,7 @@ async function kerjakan(job) {
           photoCount,
         }),
       });
-      console.log(`[${WORKER_ID}] job downloader TikTok ${job.id} ${mode} selesai ${totalByte} byte`);
+      console.log(`[${WORKER_ID}] job downloader TikTok ${job.id} ${mode} selesai ${totalByte} byte metadata ${tMetadata}ms total ${Date.now() - t0}ms`);
       return;
     }
     let komentarBlokir = null;
@@ -295,7 +297,7 @@ while (Date.now() - mulai < MAX_RUNTIME_MS) {
   }
   if (!hasil.job) {
     if (Date.now() - terakhirAdaJob >= IDLE_EXIT_MS) break;
-    await new Promise(r => setTimeout(r, 3000));
+    await new Promise(r => setTimeout(r, 1000));
     continue;
   }
   terakhirAdaJob = Date.now();

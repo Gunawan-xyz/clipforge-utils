@@ -17,13 +17,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Siapkan yt-dlp dan ffmpeg
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          python3 -m pip install --user -q yt-dlp gallery-dl
+          # Jalur cepat: ffmpeg biasanya sudah ada di image runner,
+          # yt-dlp binary tunggal lebih cepat dari pip install.
+          mkdir -p "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          if ! command -v yt-dlp >/dev/null; then
+            curl -sL --max-time 60 -o "$HOME/.local/bin/yt-dlp" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+            chmod +x "$HOME/.local/bin/yt-dlp"
+          fi
+          python3 -m pip install --user -q gallery-dl &
           yt-dlp --version
-          gallery-dl --version
           ffmpeg -version | head -1
+          wait
+          gallery-dl --version
       - name: Probe IP yt-dlp (mode prioritas manual)
         if: inputs.mode == 'prioritas'
         run: |
