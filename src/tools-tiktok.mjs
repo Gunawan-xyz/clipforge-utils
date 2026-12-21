@@ -254,8 +254,10 @@ export async function unduhAudioTikTok(link, dir) {
 // Downloader TikTok uji Awan (21 Des 2026): pilihan Tanpa WM
 // Biasa, Tanpa WM HD, Audio Only. yt-dlp mengambil format
 // playAddr tanpa watermark bawaan TikTok, bukan downloadAddr
-// berwatermark. Biasa dibatasi sisi pendek sekitar 576p supaya
-// ringan, HD mengambil video+audio terbaik yang tersedia lalu
+// berwatermark. Biasa dinormalisasi buat story WhatsApp:
+// maksimal 720x1280 portrait atau 1280x720 landscape, 30FPS,
+// H.264, tanpa upscale sumber yang lebih kecil. HD mengambil
+// video+audio terbaik yang tersedia lalu
 // digabung MP4. HD bukan upscale: format terbaik asli TikTok
 // yang tersedia, sumber 720p tetap 720p. Hasil sampai 1 GiB,
 // di atas batas kirim Telegram 50 MB bot mengirim tautan
@@ -287,7 +289,7 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
   const pola = path.join(dir, `video-${mode}.%(ext)s`);
   const format = mode === 'hd'
     ? 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best'
-    : 'best[ext=mp4][height<=576]/best[height<=576]/best[ext=mp4]/best';
+    : 'best[ext=mp4][width<=720][height<=1280]/best[width<=720][height<=1280]/best[ext=mp4][width<=1280][height<=720]/best[width<=1280][height<=720]/best[ext=mp4]/best';
   await execFileP(perintahYtDlp(), [
     '--no-warnings', '--no-playlist', '--socket-timeout', '20',
     '--max-filesize', '1G', '-f', format,
@@ -298,11 +300,41 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
     .map(nama => path.join(dir, nama))
     .filter(file => fs.statSync(file).size > 0)
     .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
-  const file = kandidat[0];
-  if (!file) throw new Error('video TikTok tidak terunduh');
+  const unduhan = kandidat[0];
+  if (!unduhan) throw new Error('video TikTok tidak terunduh');
+  if (fs.statSync(unduhan).size > 1024 * 1024 * 1024) {
+    throw new Error('video TikTok terlalu besar');
+  }
+  const file = mode === 'biasa'
+    ? await normalisasiVideoBiasaTikTok(unduhan, dir)
+    : unduhan;
   const ukuran = fs.statSync(file).size;
-  if (ukuran > 1024 * 1024 * 1024) throw new Error('video TikTok terlalu besar');
+  if (!ukuran || ukuran > 1024 * 1024 * 1024) {
+    throw new Error('video TikTok terlalu besar');
+  }
   return { file, ukuran, ...(await infoMediaTikTok(file)) };
+}
+
+// Story WhatsApp paling pas 720x1280 30FPS H.264. Sumber yang
+// lebih kecil tidak di-upscale, landscape dijaga 1280x720.
+export async function normalisasiVideoBiasaTikTok(file, dir) {
+  const info = await infoMediaTikTok(file);
+  const landscape = info.width > info.height;
+  const kotak = landscape ? [1280, 720] : [720, 1280];
+  const hasil = path.join(dir, 'video-biasa-720.mp4');
+  await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', [
+    '-y', '-i', file,
+    '-map', '0:v:0', '-map', '0:a?',
+    '-vf', `scale=w=${kotak[0]}:h=${kotak[1]}:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,format=yuv420p`,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+    '-profile:v', 'high', '-level', '4.0',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-movflags', '+faststart', hasil,
+  ], { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  if (!fs.existsSync(hasil) || !fs.statSync(hasil).size) {
+    throw new Error('normalisasi video TikTok Biasa gagal');
+  }
+  return hasil;
 }
 
 function urlGambarTikTok(url) {
