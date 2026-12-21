@@ -3,14 +3,16 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: claim mode
+        description: claim (pendek otomatis) atau prioritas (manual, sesi 6 jam)
+        type: choice
+        options: [claim, prioritas]
         default: 'claim'
 permissions:
   contents: read
 jobs:
   tiktok:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - name: Siapkan yt-dlp dan ffmpeg
@@ -22,11 +24,36 @@ jobs:
           yt-dlp --version
           gallery-dl --version
           ffmpeg -version | head -1
+      - name: Probe IP yt-dlp (mode prioritas manual)
+        if: inputs.mode == 'prioritas'
+        run: |
+          echo "Lokasi runner:"
+          curl -s --max-time 10 https://ipapi.co/json/ | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('country_name'), d.get('region'), d.get('org'))" || echo "lokasi tidak terbaca"
+          echo "Probe link umum yang terbukti jalan:"
+          if yt-dlp --no-warnings --dump-single-json --skip-download "https://vt.tiktok.com/ZSGquxgt2/" > /tmp/probe-umum.json 2>/tmp/probe-umum.err; then
+            python3 -c "import json; d=json.load(open('/tmp/probe-umum.json')); print('PROBE_UMUM_OK', d.get('id'), d.get('uploader'))"
+          else
+            echo "PROBE_UMUM_GAGAL IP runner ini diblokir yt-dlp, dispatch runner lain"
+            tail -3 /tmp/probe-umum.err
+            exit 1
+          fi
+          echo "Probe link geofence 10231:"
+          if yt-dlp --no-warnings --dump-single-json --skip-download "https://vt.tiktok.com/ZSGsoTBCx/" > /tmp/probe-wilayah.json 2>/tmp/probe-wilayah.err; then
+            python3 -c "import json; d=json.load(open('/tmp/probe-wilayah.json')); print('PROBE_WILAYAH_OK', d.get('id'), d.get('uploader'))"
+          else
+            echo "PROBE_WILAYAH_GAGAL video itu tetap dibatasi wilayah dari IP ini"
+            tail -3 /tmp/probe-wilayah.err
+          fi
       - name: Jalankan empat worker TikTok paralel
         env:
           QUEUE_URL: https://antre.luminarender.my.id
           QUEUE_SECRET_WORKER: ${{ secrets.QUEUE_SECRET_WORKER }}
         run: |
+          if [ "${{ inputs.mode }}" = "prioritas" ]; then
+            export TIKTOK_MAX_RUNTIME_MS=20880000
+            export TIKTOK_IDLE_EXIT_MS=20880000
+            echo "Mode prioritas: sesi worker 348 menit, timeout workflow 360 menit"
+          fi
           for i in 1 2 3 4; do
             WORKER_ID=runner-clipforge-tiktok-${{ github.run_id }}-${{ github.run_attempt }}-$i \
               node src/tiktok-worker.mjs &
