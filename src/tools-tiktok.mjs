@@ -203,10 +203,29 @@ export function postingFotoTikTok(link, metadata) {
 }
 
 export async function ambilMetadataTikTok(link) {
-  const { stdout } = await execFileP(perintahYtDlp(), [
-    '--dump-single-json', '--no-warnings', '--no-playlist',
-    '--socket-timeout', '20', linkYtDlpTikTok(link),
-  ], { timeout: 90_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
+  // Status 10231 adalah geofence TikTok: video hidup di HP Awan
+  // tetapi ditolak dari wilayah runner (job HD 21 Des 2026 07.20
+  // WITA). Coba petunjuk negara ID lalu US sebelum menyerah,
+  // runner berikutnya juga masih bisa mencoba wilayah lain.
+  let stdout = '';
+  let galatTerakhir;
+  for (const negara of [null, 'ID', 'US']) {
+    try {
+      ({ stdout } = await execFileP(perintahYtDlp(), [
+        '--dump-single-json', '--no-warnings', '--no-playlist',
+        '--socket-timeout', '20',
+        ...(negara ? ['--xff', negara] : []),
+        linkYtDlpTikTok(link),
+      ], { timeout: 90_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 }));
+      galatTerakhir = null;
+      break;
+    } catch (err) {
+      galatTerakhir = err;
+      const pesan = String(err?.stderr || err?.message || '');
+      if (!/status code 10231|video not available/i.test(pesan)) throw err;
+    }
+  }
+  if (galatTerakhir) throw galatTerakhir;
   const metadata = JSON.parse(stdout);
   if (!metadata?.id) throw new Error('metadata TikTok kosong');
   if (postingFotoTikTok(link, metadata)) {
@@ -237,7 +256,10 @@ export async function unduhAudioTikTok(link, dir) {
 // playAddr tanpa watermark bawaan TikTok, bukan downloadAddr
 // berwatermark. Biasa dibatasi sisi pendek sekitar 576p supaya
 // ringan, HD mengambil video+audio terbaik yang tersedia lalu
-// digabung MP4. Batas kirim Telegram 50 MB, hasil dibatasi 49 MB.
+// digabung MP4. HD bukan upscale: format terbaik asli TikTok
+// yang tersedia, sumber 720p tetap 720p. Hasil sampai 1 GiB,
+// di atas batas kirim Telegram 50 MB bot mengirim tautan
+// download 24 jam, bukan menurunkan kualitas diam-diam.
 export async function infoMediaTikTok(file) {
   try {
     const { stdout } = await execFileP('ffprobe', [
@@ -268,9 +290,9 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
     : 'best[ext=mp4][height<=576]/best[height<=576]/best[ext=mp4]/best';
   await execFileP(perintahYtDlp(), [
     '--no-warnings', '--no-playlist', '--socket-timeout', '20',
-    '--max-filesize', '49M', '-f', format,
+    '--max-filesize', '1G', '-f', format,
     '--merge-output-format', 'mp4', '-o', pola, linkYtDlpTikTok(link),
-  ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  ], { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
   const kandidat = fs.readdirSync(dir)
     .filter(nama => nama.startsWith(`video-${mode}.`))
     .map(nama => path.join(dir, nama))
@@ -279,7 +301,7 @@ export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
   const file = kandidat[0];
   if (!file) throw new Error('video TikTok tidak terunduh');
   const ukuran = fs.statSync(file).size;
-  if (ukuran > 49 * 1024 * 1024) throw new Error('video TikTok terlalu besar');
+  if (ukuran > 1024 * 1024 * 1024) throw new Error('video TikTok terlalu besar');
   return { file, ukuran, ...(await infoMediaTikTok(file)) };
 }
 

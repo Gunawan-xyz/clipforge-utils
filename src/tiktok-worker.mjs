@@ -6,6 +6,7 @@
 // IP runner kena blokir TikTok: job dikembalikan antre dan runner
 // berikutnya yang mencoba, bukan langsung gagal ke member.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {
@@ -42,15 +43,16 @@ async function antrean(pathname, body) {
 
 function klasifikasiGagal(err) {
   const pesan = String(err?.stderr || err?.message || err || '');
-  const permanen = /private video|video unavailable|not available|removed|deleted|does not exist|invalid url|unsupported url/i
+  const geofence = /status code 10231/i.test(pesan);
+  const permanen = !geofence && /private video|video unavailable|not available|removed|deleted|does not exist|invalid url|unsupported url/i
     .test(pesan);
   const blokir = /http error (403|429)|status code 403|status code 429|forbidden|too many requests|rate.?limit|blocked|captcha|login required|sign in to confirm|unable to download webpage|failed to extract|tiktok komentar http (403|429)|tiktok komentar status/i
     .test(pesan);
   const jaringan = /fetch failed|network|econn|etimedout|timed out|timeout|socket|temporary failure|connection reset/i
     .test(pesan);
   return {
-    blocked: blokir,
-    retryable: !permanen && (blokir || jaringan),
+    blocked: blokir || geofence,
+    retryable: !permanen && (blokir || jaringan || geofence),
     error: pesan.replace(/\s+/g, ' ').slice(0, 500),
   };
 }
@@ -71,21 +73,79 @@ function metadataRingkas(metadata, extra = {}) {
     ...extra,
   };
 }
+async function sha256Rentang(file, mulai, akhir) {
+  const hash = crypto.createHash('sha256');
+  for await (const potongan of fs.createReadStream(file, { start: mulai, end: akhir })) {
+    hash.update(potongan);
+  }
+  return hash.digest('hex');
+}
 async function uploadHasil(job, indeks, hasil, tipe, nama) {
+  const ukuran = fs.statSync(hasil.file).size;
+  const kepalaDasar = {
+    authorization: `Bearer ${SECRET}`,
+    'x-lumina-worker-id': WORKER_ID,
+    'x-lumina-tipe-hasil': tipe,
+    'x-lumina-nama-hasil': nama,
+    'x-lumina-width': String(hasil.width || 0),
+    'x-lumina-height': String(hasil.height || 0),
+    'x-lumina-duration': String(hasil.duration || 0),
+    'content-type': tipe === 'video' ? 'video/mp4'
+      : tipe === 'foto' ? 'image/jpeg' : 'audio/mpeg',
+  };
+  // Video besar diunggah per 32 MB supaya tidak kena batas
+  // request Cloudflare dan tidak dibaca utuh ke RAM runner.
+  // Antrean menggabung dan memverifikasi hash totalnya.
+  if (tipe === 'video' && ukuran > 32 * 1024 * 1024) {
+    const ukuranPotongan = 32 * 1024 * 1024;
+    const jumlah = Math.ceil(ukuran / ukuranPotongan);
+    const shaTotal = await sha256Rentang(hasil.file, 0, ukuran - 1);
+    for (let potongan = 0; potongan < jumlah; potongan++) {
+      const mulai = potongan * ukuranPotongan;
+      const akhir = Math.min(ukuran, mulai + ukuranPotongan) - 1;
+      const shaPotongan = await sha256Rentang(hasil.file, mulai, akhir);
+      let galatTerakhir;
+      for (let coba = 1; coba <= 4; coba++) {
+        try {
+          const upload = await fetch(
+            `${QUEUE}/tiktok/jobs/${job.id}/upload-hasil/${indeks}/potongan/${potongan}`, {
+              method: 'POST',
+              headers: {
+                ...kepalaDasar,
+                'content-length': String(akhir - mulai + 1),
+                'x-lumina-size': String(ukuran),
+                'x-lumina-sha256': shaTotal,
+                'x-lumina-chunk-count': String(jumlah),
+                'x-lumina-chunk-size': String(ukuranPotongan),
+                'x-lumina-chunk-sha256': shaPotongan,
+              },
+              body: fs.createReadStream(hasil.file, { start: mulai, end: akhir }),
+              duplex: 'half',
+              signal: AbortSignal.timeout(600_000),
+            });
+          const hasilUpload = await upload.json().catch(() => ({}));
+          if (!upload.ok || !hasilUpload.ok) {
+            throw new Error(`upload potongan hasil TikTok HTTP ${upload.status}: ${hasilUpload.error || ''}`);
+          }
+          if (potongan === jumlah - 1 && !hasilUpload.lengkap) {
+            throw new Error('potongan terakhir hasil TikTok belum lengkap di antrean');
+          }
+          galatTerakhir = null;
+          break;
+        } catch (err) {
+          galatTerakhir = err;
+          if (/HTTP 4\d\d/.test(err.message) && !/HTTP 408|HTTP 409|HTTP 429/.test(err.message)) break;
+          if (coba < 4) await new Promise(r => setTimeout(r, coba * 5000));
+        }
+      }
+      if (galatTerakhir) throw galatTerakhir;
+    }
+    return ukuran;
+  }
   const isi = fs.readFileSync(hasil.file);
   const upload = await fetch(`${QUEUE}/tiktok/jobs/${job.id}/upload-hasil/${indeks}`, {
     method: 'POST',
-    headers: {
-      authorization: `Bearer ${SECRET}`,
-      'x-lumina-worker-id': WORKER_ID,
-      'x-lumina-tipe-hasil': tipe,
-      'x-lumina-nama-hasil': nama,
-      'x-lumina-width': String(hasil.width || 0),
-      'x-lumina-height': String(hasil.height || 0),
-      'x-lumina-duration': String(hasil.duration || 0),
-      'content-type': tipe === 'video' ? 'video/mp4'
-        : tipe === 'foto' ? 'image/jpeg' : 'audio/mpeg',
-    },
+    headers: kepalaDasar,
     body: isi,
     signal: AbortSignal.timeout(180_000),
   });
@@ -148,17 +208,9 @@ async function kerjakan(job) {
               namaHasilTikTok(metadata, `-${indeks + 1}${ekstensi}`));
           }
         } else {
-          let video;
-          try {
-            video = await unduhVideoTikTok(job.link, dir, mode);
-          } catch (err) {
-            // HD bisa melewati batas kirim Telegram. Turun ke
-            // Biasa supaya member tetap dapat video, kualitas
-            // asli hasil ditulis bot dari info file.
-            if (mode !== 'hd') throw err;
-            console.error('unduh HD TikTok gagal, turun Biasa:', err.message);
-            video = await unduhVideoTikTok(job.link, dir, 'biasa');
-          }
+          // HD yang hasilnya besar tidak diturunkan ke Biasa.
+          // Bot mengirim tautan download 24 jam di atas 50 MB.
+          const video = await unduhVideoTikTok(job.link, dir, mode);
           infoVideo = video;
           totalByte += await uploadHasil(job, 0, video, 'video',
             namaHasilTikTok(metadata, '.mp4'));
