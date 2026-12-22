@@ -1,6 +1,8 @@
-// Worker runner khusus Tools TikTok Audio + Preset dan
-// Downloader uji Awan. Satu workflow menjalankan empat proses
-// ini paralel. Tiap proses claim satu job dari antrean VPS,
+// Worker Tools TikTok Audio + Preset dan Downloader.
+// Mesin utama permanen instabox-fourty dua proses systemd
+// (22 Des 2026, arahan Awan), runner Clipforge empat proses
+// cadangan IP blokir/geofence dan overflow. Tiap proses claim
+// satu job dari antrean VPS,
 // mengambil media dengan yt-dlp, memindai komentar khusus
 // Audio + Preset, mengunggah hasil balik ke antrean, lalu complete.
 // IP runner kena blokir TikTok: job dikembalikan antre dan runner
@@ -12,17 +14,23 @@ import os from 'node:os';
 import {
   ambilMetadataTikTok, unduhAudioTikTok, pindaiPresetKomentar,
   unduhVideoTikTok, fotoSlideshowTikTok, unduhFotoSlideshowTikTok,
-  ambilUrlFotoSlideshowTikTok, postingFotoTikTok,
+  ambilMediaFotoSlideshowTikTok, postingFotoTikTok,
+  unduhKlipLiveTikTok, buatVideoFotoTikTok,
 } from './tools-tiktok.mjs';
 
 const QUEUE = String(process.env.QUEUE_URL || 'https://antre.luminarender.my.id')
   .replace(/\/$/, '');
 const SECRET = process.env.QUEUE_SECRET_WORKER || process.env.QUEUE_SECRET_RUNNER || '';
 const WORKER_ID = process.env.WORKER_ID || '';
-const IDLE_EXIT_MS = Number(process.env.TIKTOK_IDLE_EXIT_MS || 180_000);
-const MAX_RUNTIME_MS = Number(process.env.TIKTOK_MAX_RUNTIME_MS || 25 * 60_000);
-if (!SECRET || !/^runner-clipforge-tiktok-[a-z0-9-]+$/i.test(WORKER_ID)) {
-  console.error('QUEUE_SECRET_WORKER dan WORKER_ID runner-clipforge-tiktok-* wajib ada');
+// Nilai 0 berarti permanen: tidak keluar karena idle dan tidak
+// ada batas runtime, dipakai service systemd instabox-fourty.
+// Runner Clipforge tetap memakai batas sesi workflow-nya.
+const IDLE_EXIT_MS = process.env.TIKTOK_IDLE_EXIT_MS === undefined
+  ? 180_000 : Number(process.env.TIKTOK_IDLE_EXIT_MS);
+const MAX_RUNTIME_MS = process.env.TIKTOK_MAX_RUNTIME_MS === undefined
+  ? 25 * 60_000 : Number(process.env.TIKTOK_MAX_RUNTIME_MS);
+if (!SECRET || !/^(?:runner-clipforge-tiktok-[a-z0-9-]+|instabox-fourty-tiktok-[12])$/i.test(WORKER_ID)) {
+  console.error('QUEUE_SECRET_WORKER dan WORKER_ID worker TikTok resmi wajib ada');
   process.exit(1);
 }
 
@@ -186,29 +194,49 @@ async function kerjakan(job) {
       const mode = ['biasa', 'hd', 'audio'].includes(job.mode) ? job.mode : 'biasa';
       let totalByte = 0;
       let photoCount = 0;
+      let liveCount = 0;
       let infoVideo = {};
       if (mode === 'audio') {
         const audio = await unduhAudioTikTok(job.link, dir);
         totalByte += await uploadHasil(job, 0, audio, 'audio',
           namaHasilTikTok(metadata, '.mp3'));
       } else {
-        let fotoUrls = fotoSlideshowTikTok(metadata);
+        let mediaFoto = fotoSlideshowTikTok(metadata)
+          .map(fotoUrl => ({ fotoUrl, liveUrl: null }));
         if (postingFotoTikTok(job.link, metadata)) {
           try {
-            const lengkap = await ambilUrlFotoSlideshowTikTok(job.link);
-            if (lengkap.length > fotoUrls.length) fotoUrls = lengkap;
+            const lengkap = await ambilMediaFotoSlideshowTikTok(job.link);
+            if (lengkap.length >= mediaFoto.length) mediaFoto = lengkap;
           } catch (err) {
             console.error('gallery-dl slideshow TikTok gagal, pakai sampul:', err.message);
           }
         }
-        if (fotoUrls.length) {
-          const foto = await unduhFotoSlideshowTikTok(fotoUrls, dir);
-          photoCount = foto.length;
+        if (mediaFoto.length) {
+          // Posting foto jadi satu video total 15 detik, jatah
+          // tiap foto rata, audio dari TikTok-nya. Foto live
+          // memakai klip geraknya bila terbaca, sisanya diam.
+          const foto = await unduhFotoSlideshowTikTok(
+            mediaFoto.map(item => item.fotoUrl), dir);
+          const items = [];
           for (const [indeks, item] of foto.entries()) {
-            const ekstensi = path.extname(item.file) || '.jpg';
-            totalByte += await uploadHasil(job, indeks, item, 'foto',
-              namaHasilTikTok(metadata, `-${indeks + 1}${ekstensi}`));
+            const live = mediaFoto[indeks]?.liveUrl
+              ? await unduhKlipLiveTikTok(mediaFoto[indeks].liveUrl, dir, indeks)
+              : null;
+            items.push({ ...item, liveFile: live?.file || null });
           }
+          let audioFile = null;
+          try {
+            audioFile = (await unduhAudioTikTok(job.link, dir)).file;
+          } catch (err) {
+            console.error('audio posting foto TikTok gagal, video senyap:',
+              err.message);
+          }
+          const video = await buatVideoFotoTikTok(items, audioFile, dir, mode);
+          infoVideo = video;
+          photoCount = video.photoCount;
+          liveCount = video.liveCount;
+          totalByte += await uploadHasil(job, 0, video, 'video',
+            namaHasilTikTok(metadata, '.mp4'));
         } else {
           // HD yang hasilnya besar tidak diturunkan ke Biasa.
           // Bot mengirim tautan download 24 jam di atas 50 MB.
@@ -226,6 +254,7 @@ async function kerjakan(job) {
           duration: infoVideo.duration || metadata.duration,
           fps: infoVideo.fps || metadata.fps,
           photoCount,
+          liveCount,
         }),
       });
       console.log(`[${WORKER_ID}] job downloader TikTok ${job.id} ${mode} selesai ${totalByte} byte metadata ${tMetadata}ms total ${Date.now() - t0}ms`);
@@ -286,7 +315,7 @@ async function kerjakan(job) {
 
 const mulai = Date.now();
 let terakhirAdaJob = Date.now();
-while (Date.now() - mulai < MAX_RUNTIME_MS) {
+while (!MAX_RUNTIME_MS || Date.now() - mulai < MAX_RUNTIME_MS) {
   let hasil;
   try {
     hasil = await antrean('/tiktok/claim', { workerId: WORKER_ID });
@@ -296,7 +325,7 @@ while (Date.now() - mulai < MAX_RUNTIME_MS) {
     continue;
   }
   if (!hasil.job) {
-    if (Date.now() - terakhirAdaJob >= IDLE_EXIT_MS) break;
+    if (IDLE_EXIT_MS && Date.now() - terakhirAdaJob >= IDLE_EXIT_MS) break;
     await new Promise(r => setTimeout(r, 1000));
     continue;
   }
@@ -304,4 +333,4 @@ while (Date.now() - mulai < MAX_RUNTIME_MS) {
   await kerjakan(hasil.job);
   terakhirAdaJob = Date.now();
 }
-console.log(`[${WORKER_ID}] runner TikTok selesai`);
+console.log(`[${WORKER_ID}] worker TikTok selesai`);

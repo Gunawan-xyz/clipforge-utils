@@ -437,3 +437,154 @@ export async function ambilUrlFotoSlideshowTikTok(link) {
     .map(url => url.trim()).filter(urlGambarTikTok))];
   return urls.slice(0, 20);
 }
+
+// Foto live TikTok: tiap foto di imagePost bisa membawa klip
+// gerak pendeknya sendiri. gallery-dl --get-urls hanya memberi
+// URL gambar diamnya, jadi data lengkapnya diambil lewat -j
+// (JSON) dan klip live dicari di dalam objek tiap foto. Kalau
+// TikTok tidak menyerahkan klipnya, foto itu diperlakukan diam.
+function cariUrlLiveTikTok(objek, jalur = '') {
+  const kandidat = [];
+  const jalan = (nilai, kunci) => {
+    if (typeof nilai === 'string') {
+      if (urlGambarTikTok(nilai)
+          && (/\.mp4(?:\?|$)/i.test(nilai) || /live|video/i.test(kunci))) {
+        kandidat.push({ url: nilai, live: /live/i.test(kunci) });
+      }
+      return;
+    }
+    if (Array.isArray(nilai)) {
+      nilai.forEach(item => jalan(item, kunci));
+      return;
+    }
+    if (nilai && typeof nilai === 'object') {
+      for (const [k, v] of Object.entries(nilai)) {
+        if (k === 'imageURL') continue;
+        jalan(v, `${kunci}.${k}`);
+      }
+    }
+  };
+  jalan(objek, jalur);
+  kandidat.sort((a, b) => Number(b.live) - Number(a.live));
+  return kandidat[0]?.url || null;
+}
+
+export function mediaFotoDariGalleryDl(json) {
+  const cariImagePost = (nilai, dalam = 0) => {
+    if (!nilai || typeof nilai !== 'object' || dalam > 8) return null;
+    if (Array.isArray(nilai.imagePost?.images)) return nilai.imagePost.images;
+    for (const v of Object.values(nilai)) {
+      const ketemu = cariImagePost(v, dalam + 1);
+      if (ketemu) return ketemu;
+    }
+    return null;
+  };
+  const images = cariImagePost(json) || [];
+  return images.slice(0, 20).map(img => {
+    const urlList = img?.imageURL?.urlList || [];
+    const fotoUrl = urlList.find(urlGambarTikTok) || null;
+    return { fotoUrl, liveUrl: cariUrlLiveTikTok(img) };
+  }).filter(item => item.fotoUrl);
+}
+
+export async function ambilMediaFotoSlideshowTikTok(link) {
+  try {
+    const { stdout } = await execFileP(process.env.GALLERY_DL_PATH || 'gallery-dl', [
+      '-j', '--no-mtime', String(link || ''),
+    ], { timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+    const media = mediaFotoDariGalleryDl(JSON.parse(stdout));
+    if (media.length) return media;
+  } catch (err) {
+    console.error('gallery-dl JSON slideshow TikTok gagal, pakai daftar URL:',
+      err.message);
+  }
+  const urls = await ambilUrlFotoSlideshowTikTok(link);
+  return urls.map(fotoUrl => ({ fotoUrl, liveUrl: null }));
+}
+
+export async function unduhKlipLiveTikTok(url, dir, indeks) {
+  if (!urlGambarTikTok(url)) return null;
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.tiktok.com/' },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) return null;
+    const isi = Buffer.from(await res.arrayBuffer());
+    if (!isi.length || isi.length > 30 * 1024 * 1024) return null;
+    const file = path.join(dir,
+      `live-${String(indeks + 1).padStart(2, '0')}.mp4`);
+    fs.writeFileSync(file, isi);
+    const info = await infoMediaTikTok(file);
+    if (!info.width || !info.height || !info.duration) {
+      fs.rmSync(file, { force: true });
+      return null;
+    }
+    return { file, ukuran: isi.length, ...info };
+  } catch { return null; }
+}
+
+// Posting foto jadi satu video total 15 detik (arahan Awan
+// 22 Des 2026): tiap foto dapat jatah rata 15 dibagi jumlah
+// foto, audio TikTok dipotong atau diisi senyap sampai 15
+// detik. Foto live memakai klip geraknya selama jatahnya,
+// diulang kalau klipnya lebih pendek dari jatah dan dipotong
+// kalau lebih panjang. Biasa maksimal 720x1280, HD maksimal
+// 1080x1920, sumber lebih kecil tidak di-upscale.
+export const DURASI_VIDEO_FOTO_TIKTOK = 15;
+export async function buatVideoFotoTikTok(items, audioFile, dir, mode = 'biasa') {
+  const daftar = (items || []).filter(item => item?.file).slice(0, 20);
+  if (!daftar.length) throw new Error('foto TikTok kosong buat video');
+  fs.mkdirSync(dir, { recursive: true });
+  const landscape = daftar[0].width > daftar[0].height;
+  const kotak = mode === 'hd'
+    ? (landscape ? [1920, 1080] : [1080, 1920])
+    : (landscape ? [1280, 720] : [720, 1280]);
+  const lebarSumber = Math.max(...daftar.map(item => item.width || 0));
+  const tinggiSumber = Math.max(...daftar.map(item => item.height || 0));
+  const skala = Math.min(1, kotak[0] / (lebarSumber || kotak[0]),
+    kotak[1] / (tinggiSumber || kotak[1]));
+  const genap = nilai => Math.max(2, Math.round(nilai / 2) * 2);
+  const lebar = genap((lebarSumber || kotak[0]) * skala);
+  const tinggi = genap((tinggiSumber || kotak[1]) * skala);
+  const jatah = DURASI_VIDEO_FOTO_TIKTOK / daftar.length;
+  const argumen = ['-y'];
+  for (const item of daftar) {
+    if (item.liveFile) {
+      argumen.push('-stream_loop', '-1', '-t', jatah.toFixed(3),
+        '-i', item.liveFile);
+    } else {
+      argumen.push('-loop', '1', '-framerate', '30', '-t',
+        jatah.toFixed(3), '-i', item.file);
+    }
+  }
+  if (audioFile) argumen.push('-i', audioFile);
+  else argumen.push('-f', 'lavfi', '-t', String(DURASI_VIDEO_FOTO_TIKTOK),
+    '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+  const filter = daftar.map((_, i) =>
+    `[${i}:v]scale=w=${lebar}:h=${tinggi}:force_original_aspect_ratio=decrease,` +
+    `pad=${lebar}:${tinggi}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,` +
+    `format=yuv420p[v${i}]`).join(';') + ';' +
+    daftar.map((_, i) => `[v${i}]`).join('') +
+    `concat=n=${daftar.length}:v=1:a=0[video];` +
+    `[${daftar.length}:a]aresample=44100,apad,atrim=0:${DURASI_VIDEO_FOTO_TIKTOK}[audio]`;
+  const hasil = path.join(dir, `video-foto-${mode}.mp4`);
+  argumen.push('-filter_complex', filter, '-map', '[video]',
+    '-map', '[audio]', '-t', String(DURASI_VIDEO_FOTO_TIKTOK),
+    '-c:v', 'libx264', '-preset', 'superfast',
+    '-crf', mode === 'hd' ? '20' : '23',
+    '-profile:v', 'high', '-level', '4.0',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-movflags', '+faststart', hasil);
+  await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', argumen,
+    { timeout: 600_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  if (!fs.existsSync(hasil) || !fs.statSync(hasil).size) {
+    throw new Error('video foto TikTok gagal dibuat');
+  }
+  return {
+    file: hasil, ukuran: fs.statSync(hasil).size,
+    ...(await infoMediaTikTok(hasil)),
+    photoCount: daftar.length,
+    liveCount: daftar.filter(item => item.liveFile).length,
+  };
+}
