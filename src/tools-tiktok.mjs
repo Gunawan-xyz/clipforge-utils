@@ -355,7 +355,7 @@ function urlGambarTikTok(url) {
     const u = new URL(String(url || ''));
     const host = u.hostname.toLowerCase();
     return u.protocol === 'https:'
-      && (host.endsWith('.tiktokcdn.com') || host.endsWith('.tiktokcdn-us.com')
+      && (/(^|\.)tiktokcdn(-[a-z]+)?\.com$/.test(host)
         || host.endsWith('.tiktok.com'));
   } catch { return false; }
 }
