@@ -196,13 +196,41 @@ export function linkYtDlpTikTok(link) {
     return url.toString();
   } catch { return String(link || ''); }
 }
+// Link share aplikasi TikTok bentuknya pendek vt/vm.tiktok.com
+// yang redirect ke /photo/ atau /video/. yt-dlp mengikuti
+// redirect itu lalu menolak URL /photo/ sebagai Unsupported URL
+// (kejadian share foto Awan 22 Des 2026 15.48 WITA), jadi link
+// pendek diselesaikan dulu ke URL aslinya sebelum masuk yt-dlp
+// atau gallery-dl. Gagal resolve berarti link asli dipakai apa
+// adanya, perilaku lama tidak berubah.
+export async function selesaikanLinkTikTok(link) {
+  let kini = String(link || '');
+  try {
+    for (let lompat = 0; lompat < 5; lompat++) {
+      const url = new URL(kini);
+      if (!HOST_TIKTOK.has(url.hostname.toLowerCase())) break;
+      if (/\/(?:photo|video)\/\d+/.test(url.pathname)) break;
+      const res = await fetch(kini, {
+        redirect: 'manual',
+        headers: { 'user-agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(15_000),
+      });
+      const tujuan = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!tujuan) break;
+      kini = new URL(tujuan, kini).toString();
+    }
+  } catch { return String(link || ''); }
+  return kini;
+}
 export function postingFotoTikTok(link, metadata) {
   return /\/photo\/\d+/.test(String(link || ''))
     || /\/photo\/\d+/.test(String(metadata?.webpage_url || ''))
     || String(metadata?.thumbnail || '').includes('photomode');
 }
 
-export async function ambilMetadataTikTok(link) {
+export async function ambilMetadataTikTok(linkMentah) {
+  const link = await selesaikanLinkTikTok(linkMentah);
   // Status 10231 adalah geofence TikTok: video hidup di HP Awan
   // tetapi ditolak dari wilayah runner (job HD 21 Des 2026 07.20
   // WITA). Coba petunjuk negara ID lalu US sebelum menyerah,
@@ -234,7 +262,8 @@ export async function ambilMetadataTikTok(link) {
   return metadata;
 }
 
-export async function unduhAudioTikTok(link, dir) {
+export async function unduhAudioTikTok(linkMentah, dir) {
+  const link = await selesaikanLinkTikTok(linkMentah);
   fs.mkdirSync(dir, { recursive: true });
   const pola = path.join(dir, 'audio.%(ext)s');
   await execFileP(perintahYtDlp(), [
@@ -284,7 +313,8 @@ export async function infoMediaTikTok(file) {
   }
 }
 
-export async function unduhVideoTikTok(link, dir, mode = 'biasa') {
+export async function unduhVideoTikTok(linkMentah, dir, mode = 'biasa') {
+  const link = await selesaikanLinkTikTok(linkMentah);
   fs.mkdirSync(dir, { recursive: true });
   const pola = path.join(dir, `video-${mode}.%(ext)s`);
   const format = mode === 'hd'
@@ -429,7 +459,8 @@ export async function unduhFotoSlideshowTikTok(urls, dir) {
 // Daftar foto slideshow lengkap tidak diberikan yt-dlp. gallery-dl
 // di runner membaca posting foto publik, hasil URL-nya tetap
 // disaring ke CDN TikTok sebelum diunduh worker.
-export async function ambilUrlFotoSlideshowTikTok(link) {
+export async function ambilUrlFotoSlideshowTikTok(linkMentah) {
+  const link = await selesaikanLinkTikTok(linkMentah);
   const { stdout } = await execFileP(process.env.GALLERY_DL_PATH || 'gallery-dl', [
     '--get-urls', '--no-mtime', String(link || ''),
   ], { timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
@@ -487,7 +518,8 @@ export function mediaFotoDariGalleryDl(json) {
   }).filter(item => item.fotoUrl);
 }
 
-export async function ambilMediaFotoSlideshowTikTok(link) {
+export async function ambilMediaFotoSlideshowTikTok(linkMentah) {
+  const link = await selesaikanLinkTikTok(linkMentah);
   try {
     const { stdout } = await execFileP(process.env.GALLERY_DL_PATH || 'gallery-dl', [
       '-j', '--no-mtime', String(link || ''),
