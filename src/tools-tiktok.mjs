@@ -266,17 +266,18 @@ export async function ambilMetadataTikTok(linkMentah) {
 // mentah TikTok terdengar lebih kecil daripada di aplikasi
 // TikTok, sama seperti hasil ssstik.io. Aplikasi menaikkan
 // keras suara saat memutar, berkas unduhan tidak. Hasil
-// downloader dinaikkan mendekati keras aplikasi: target
-// -14 LUFS, minimal +2 dB biar tetap terasa ditambah dikit,
-// maksimal +6 dB biar tidak berlebihan, limiter 0,95 menjaga
+// downloader dinaikkan mendekati keras aplikasi. Putaran
+// pertama target -14 LUFS minimal +2 dB masih kurang keras
+// menurut Awan, jadi dinaikkan lagi: target -11 LUFS,
+// minimal +4 dB, maksimal +10 dB, limiter 0,95 menjaga
 // puncak suara tidak pecah. Audio + Preset tidak dinaikkan,
 // audionya dipakai apa adanya buat render preset.
-export const TARGET_LUFS_TIKTOK = -14;
-export const GAIN_MIN_DB_TIKTOK = 2;
-export const GAIN_MAKS_DB_TIKTOK = 6;
+export const TARGET_LUFS_TIKTOK = -11;
+export const GAIN_MIN_DB_TIKTOK = 4;
+export const GAIN_MAKS_DB_TIKTOK = 10;
 export function gainVolumeTikTokDariLufs(lufs) {
   const nilai = Number(lufs);
-  if (!Number.isFinite(nilai)) return 3;
+  if (!Number.isFinite(nilai)) return 5;
   const gain = Math.min(GAIN_MAKS_DB_TIKTOK,
     Math.max(GAIN_MIN_DB_TIKTOK, TARGET_LUFS_TIKTOK - nilai));
   return Math.round(gain * 10) / 10;
@@ -295,7 +296,7 @@ async function adaAudioTikTok(file) {
 }
 // Ukur keras audio asli (LUFS terintegrasi) lalu hitung gain.
 // null berarti tidak ada trek audio. Pengukuran gagal jatuh
-// ke +3 dB, tetap ditambah dikit seperti arahan Awan.
+// ke +5 dB, tetap dinaikkan seperti arahan Awan.
 export async function ukurGainVolumeTikTok(file) {
   if (!await adaAudioTikTok(file)) return null;
   try {
@@ -304,9 +305,9 @@ export async function ukurGainVolumeTikTok(file) {
       '-af', 'loudnorm=print_format=json', '-f', 'null', '-',
     ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
     const cocok = String(stderr || '').match(/\{[^{}]*"input_i"[^{}]*\}/);
-    if (!cocok) return 3;
+    if (!cocok) return 5;
     return gainVolumeTikTokDariLufs(JSON.parse(cocok[0]).input_i);
-  } catch { return 3; }
+  } catch { return 5; }
 }
 
 export async function unduhAudioTikTok(linkMentah, dir, opsi = {}) {
