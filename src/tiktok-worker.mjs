@@ -197,7 +197,8 @@ async function kerjakan(job) {
       let liveCount = 0;
       let infoVideo = {};
       if (mode === 'audio') {
-        const audio = await unduhAudioTikTok(job.link, dir);
+        const audio = await unduhAudioTikTok(job.link, dir,
+          { boostVolume: true });
         totalByte += await uploadHasil(job, 0, audio, 'audio',
           namaHasilTikTok(metadata, '.mp3'));
       } else {

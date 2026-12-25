@@ -262,7 +262,54 @@ export async function ambilMetadataTikTok(linkMentah) {
   return metadata;
 }
 
-export async function unduhAudioTikTok(linkMentah, dir) {
+// Volume hasil downloader (25 Des 2026, arahan Awan): audio
+// mentah TikTok terdengar lebih kecil daripada di aplikasi
+// TikTok, sama seperti hasil ssstik.io. Aplikasi menaikkan
+// keras suara saat memutar, berkas unduhan tidak. Hasil
+// downloader dinaikkan mendekati keras aplikasi: target
+// -14 LUFS, minimal +2 dB biar tetap terasa ditambah dikit,
+// maksimal +6 dB biar tidak berlebihan, limiter 0,95 menjaga
+// puncak suara tidak pecah. Audio + Preset tidak dinaikkan,
+// audionya dipakai apa adanya buat render preset.
+export const TARGET_LUFS_TIKTOK = -14;
+export const GAIN_MIN_DB_TIKTOK = 2;
+export const GAIN_MAKS_DB_TIKTOK = 6;
+export function gainVolumeTikTokDariLufs(lufs) {
+  const nilai = Number(lufs);
+  if (!Number.isFinite(nilai)) return 3;
+  const gain = Math.min(GAIN_MAKS_DB_TIKTOK,
+    Math.max(GAIN_MIN_DB_TIKTOK, TARGET_LUFS_TIKTOK - nilai));
+  return Math.round(gain * 10) / 10;
+}
+export function filterVolumeTikTok(gainDb) {
+  return `volume=${gainDb}dB,alimiter=limit=0.95:level=false`;
+}
+async function adaAudioTikTok(file) {
+  try {
+    const { stdout } = await execFileP('ffprobe', [
+      '-v', 'error', '-select_streams', 'a:0',
+      '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', file,
+    ], { timeout: 30_000, killSignal: 'SIGKILL' });
+    return Boolean(String(stdout || '').trim());
+  } catch { return false; }
+}
+// Ukur keras audio asli (LUFS terintegrasi) lalu hitung gain.
+// null berarti tidak ada trek audio. Pengukuran gagal jatuh
+// ke +3 dB, tetap ditambah dikit seperti arahan Awan.
+export async function ukurGainVolumeTikTok(file) {
+  if (!await adaAudioTikTok(file)) return null;
+  try {
+    const { stderr } = await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', [
+      '-hide_banner', '-i', file, '-map', '0:a:0',
+      '-af', 'loudnorm=print_format=json', '-f', 'null', '-',
+    ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
+    const cocok = String(stderr || '').match(/\{[^{}]*"input_i"[^{}]*\}/);
+    if (!cocok) return 3;
+    return gainVolumeTikTokDariLufs(JSON.parse(cocok[0]).input_i);
+  } catch { return 3; }
+}
+
+export async function unduhAudioTikTok(linkMentah, dir, opsi = {}) {
   const link = await selesaikanLinkTikTok(linkMentah);
   fs.mkdirSync(dir, { recursive: true });
   const pola = path.join(dir, 'audio.%(ext)s');
@@ -274,7 +321,25 @@ export async function unduhAudioTikTok(linkMentah, dir) {
     '-x', '--audio-format', 'mp3', '--audio-quality', '128K',
     '-o', pola, linkYtDlpTikTok(link),
   ], { timeout: 180_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
-  const file = path.join(dir, 'audio.mp3');
+  let file = path.join(dir, 'audio.mp3');
+  // Audio Only downloader ikut dinaikkan volumenya. Pemanggil
+  // Audio + Preset dan video foto tidak meminta ini: yang satu
+  // audionya apa adanya, yang satu dinaikkan di video fotonya.
+  if (opsi.boostVolume) {
+    const gain = await ukurGainVolumeTikTok(file);
+    if (gain != null) {
+      const hasil = path.join(dir, 'audio-volume.mp3');
+      await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', [
+        '-y', '-i', file, '-map', '0:a:0',
+        '-af', filterVolumeTikTok(gain),
+        '-c:a', 'libmp3lame', '-b:a', '160k', hasil,
+      ], { timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+      if (!fs.existsSync(hasil) || !fs.statSync(hasil).size) {
+        throw new Error('naikkan volume audio TikTok gagal');
+      }
+      file = hasil;
+    }
+  }
   const ukuran = fs.statSync(file).size;
   if (!ukuran || ukuran > 20 * 1024 * 1024) throw new Error('audio TikTok terlalu besar');
   return { file, ukuran };
@@ -340,12 +405,32 @@ export async function unduhVideoTikTok(linkMentah, dir, mode = 'biasa') {
   }
   const file = mode === 'biasa'
     ? await normalisasiVideoBiasaTikTok(unduhan, dir)
-    : unduhan;
+    : await naikkanVolumeVideoTikTok(unduhan, dir);
   const ukuran = fs.statSync(file).size;
   if (!ukuran || ukuran > 1024 * 1024 * 1024) {
     throw new Error('video TikTok terlalu besar');
   }
   return { file, ukuran, ...(await infoMediaTikTok(file)) };
+}
+
+// HD: video disalin apa adanya, hanya audio yang diolah
+// ulang buat menaikkan volume. Tanpa trek audio berkas asli
+// dikembalikan utuh.
+export async function naikkanVolumeVideoTikTok(file, dir) {
+  const gain = await ukurGainVolumeTikTok(file);
+  if (gain == null) return file;
+  const hasil = path.join(dir, 'video-hd-volume.mp4');
+  await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', [
+    '-y', '-i', file, '-map', '0:v:0', '-map', '0:a:0',
+    '-map_metadata', '0', '-c:v', 'copy',
+    '-af', filterVolumeTikTok(gain),
+    '-c:a', 'aac', '-b:a', '192k',
+    '-movflags', '+faststart', hasil,
+  ], { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
+  if (!fs.existsSync(hasil) || !fs.statSync(hasil).size) {
+    throw new Error('naikkan volume video TikTok HD gagal');
+  }
+  return hasil;
 }
 
 // Story WhatsApp paling pas 720x1280 30FPS H.264. Sumber yang
@@ -355,22 +440,29 @@ export async function normalisasiVideoBiasaTikTok(file, dir) {
   const landscape = info.width > info.height;
   const kotak = landscape ? [1280, 720] : [720, 1280];
   const hasil = path.join(dir, 'video-biasa-720.mp4');
-  // Sudah H.264, di dalam kotak 720p, maks 30FPS: remux copy
+  // Sudah H.264, di dalam kotak 720p, maks 30FPS: video copy
   // saja (detik), tidak encode ulang. Encode hanya bila sumber
-  // H.265, lebih besar dari kotak, atau di atas 30FPS.
+  // H.265, lebih besar dari kotak, atau di atas 30FPS. Audio
+  // selalu diolah ulang buat menaikkan volume, kecuali sumber
+  // memang tidak punya trek audio.
   const sudahPas = info.codec === 'h264'
     && info.width > 0 && info.width <= kotak[0]
     && info.height > 0 && info.height <= kotak[1]
     && (!info.fps || info.fps <= 30);
+  const gain = await ukurGainVolumeTikTok(file);
+  const argumenAudio = gain == null
+    ? ['-c:a', 'copy']
+    : ['-af', filterVolumeTikTok(gain), '-c:a', 'aac', '-b:a', '160k'];
   const argumen = sudahPas
     ? ['-y', '-i', file, '-map', '0:v:0', '-map', '0:a?',
-      '-c', 'copy', '-movflags', '+faststart', hasil]
+      '-c:v', 'copy', ...argumenAudio,
+      '-movflags', '+faststart', hasil]
     : ['-y', '-i', file,
       '-map', '0:v:0', '-map', '0:a?',
       '-vf', `scale=w=${kotak[0]}:h=${kotak[1]}:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,format=yuv420p`,
       '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
       '-profile:v', 'high', '-level', '4.0',
-      '-c:a', 'aac', '-b:a', '128k',
+      ...(gain == null ? ['-c:a', 'aac', '-b:a', '128k'] : argumenAudio),
       '-movflags', '+faststart', hasil];
   await execFileP(process.env.FFMPEG_PATH || 'ffmpeg', argumen,
     { timeout: 900_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 });
@@ -593,13 +685,15 @@ export async function buatVideoFotoTikTok(items, audioFile, dir, mode = 'biasa')
   if (audioFile) argumen.push('-i', audioFile);
   else argumen.push('-f', 'lavfi', '-t', String(DURASI_VIDEO_FOTO_TIKTOK),
     '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+  const gain = audioFile ? await ukurGainVolumeTikTok(audioFile) : null;
+  const filterVolume = gain == null ? '' : `,${filterVolumeTikTok(gain)}`;
   const filter = daftar.map((_, i) =>
     `[${i}:v]scale=w=${lebar}:h=${tinggi}:force_original_aspect_ratio=decrease,` +
     `pad=${lebar}:${tinggi}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,` +
     `format=yuv420p[v${i}]`).join(';') + ';' +
     daftar.map((_, i) => `[v${i}]`).join('') +
     `concat=n=${daftar.length}:v=1:a=0[video];` +
-    `[${daftar.length}:a]aresample=44100,apad,atrim=0:${DURASI_VIDEO_FOTO_TIKTOK}[audio]`;
+    `[${daftar.length}:a]aresample=44100${filterVolume},apad,atrim=0:${DURASI_VIDEO_FOTO_TIKTOK}[audio]`;
   const hasil = path.join(dir, `video-foto-${mode}.mp4`);
   argumen.push('-filter_complex', filter, '-map', '[video]',
     '-map', '[audio]', '-t', String(DURASI_VIDEO_FOTO_TIKTOK),
